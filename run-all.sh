@@ -228,8 +228,8 @@ fi
 # ==============================
 if [[ "$SKIP_POOL" == false ]]; then
     section "Step 5: Creating Batch Pool"
-    log "Running: ./create-pool.sh -p $POOL_ID -v $VM_SIZE -n $NODE_COUNT"
-    ./create-pool.sh -p "$POOL_ID" -v "$VM_SIZE" -n "$NODE_COUNT" || error "Pool creation failed"
+    log "Running: ./create-pool.sh -p $POOL_ID -v $VM_SIZE -n $NODE_COUNT --enable-logging"
+    ./create-pool.sh -p "$POOL_ID" -v "$VM_SIZE" -n "$NODE_COUNT" --enable-logging || error "Pool creation failed"
     log "Batch pool created successfully"
 else
     section "Step 5: Skipping Pool Creation"

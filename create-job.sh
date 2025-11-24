@@ -130,8 +130,12 @@ for i in $(seq 1 $TASK_COUNT); do
     TASK_ID=$(printf "task-%04d" $i)
     
     # Create task configuration using jq for proper JSON generation
+    # containerRunOptions includes fluentd logging driver with job/task labels
+    # Labels are sent via fluentd-labels option to ensure they're properly forwarded
     jq -n \
       --arg taskId "$TASK_ID" \
+      --arg jobId "$JOB_ID" \
+      --arg poolId "$POOL_ID" \
       --arg cmdLine "/bin/bash -c '/app/task.sh'" \
       --arg imageName "$IMAGE_NAME" \
       --arg storageAccount "$STORAGE_ACCOUNT_NAME" \
@@ -141,9 +145,21 @@ for i in $(seq 1 $TASK_COUNT); do
         "commandLine": $cmdLine,
         "containerSettings": {
           "imageName": $imageName,
-          "containerRunOptions": "--rm"
+          "containerRunOptions": "--rm --log-driver=fluentd --log-opt fluentd-address=127.0.0.1:24224 --log-opt tag=batch.\($jobId).\($taskId) --log-opt labels=batch_job_id,batch_task_id,batch_pool_id --label batch_job_id=\($jobId) --label batch_task_id=\($taskId) --label batch_pool_id=\($poolId)"
         },
         "environmentSettings": [
+          {
+            "name": "BATCH_JOB_ID",
+            "value": $jobId
+          },
+          {
+            "name": "BATCH_TASK_ID",
+            "value": $taskId
+          },
+          {
+            "name": "BATCH_POOL_ID",
+            "value": $poolId
+          },
           {
             "name": "STORAGE_ACCOUNT_NAME",
             "value": $storageAccount

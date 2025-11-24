@@ -33,6 +33,7 @@ POOL_ID="htc-pool"
 IMAGE_NAME="${ACR_LOGIN_SERVER}/batch-task:latest"
 VM_SIZE="${BATCH_POOL_VM_SIZE:-Standard_D2s_v3}"
 NODE_COUNT="${BATCH_POOL_NODE_COUNT:-3}"
+ENABLE_LOGGING=true
 
 usage() {
     cat << EOF
@@ -43,6 +44,7 @@ Options:
     -i, --image         Container image (default: \${ACR_LOGIN_SERVER}/batch-task:latest)
     -v, --vm-size       VM size (default: $VM_SIZE)
     -n, --node-count    Number of nodes (default: $NODE_COUNT)
+    --no-logging        Disable Log Analytics logging (default: enabled)
     -h, --help          Show this help message
 
 Example:
@@ -71,6 +73,10 @@ while [[ $# -gt 0 ]]; do
             NODE_COUNT="$2"
             shift 2
             ;;
+        --no-logging)
+            ENABLE_LOGGING=false
+            shift
+            ;;
         -h|--help)
             usage
             ;;
@@ -85,12 +91,70 @@ log "  Pool ID: $POOL_ID"
 log "  Container Image: $IMAGE_NAME"
 log "  VM Size: $VM_SIZE"
 log "  Node Count: $NODE_COUNT"
+log "  Logging Enabled: $ENABLE_LOGGING"
 echo
 
 # Set Batch account context
 az batch account login \
     --name "$BATCH_ACCOUNT_NAME" \
     --resource-group "$AZURE_RESOURCE_GROUP" || error "Failed to login to Batch account"
+
+# Upload logging scripts to blob storage if logging is enabled
+if [[ "$ENABLE_LOGGING" == true ]]; then
+    log "Uploading logging scripts to blob storage..."
+    
+    # Check if scripts exist
+    if [[ ! -f "start-fluent-bit.sh" ]]; then
+        error "start-fluent-bit.sh not found"
+    fi
+    
+    # Get Log Analytics workspace details
+    if [[ -z "$LOG_ANALYTICS_WORKSPACE" ]]; then
+        error "LOG_ANALYTICS_WORKSPACE not set in environment"
+    fi
+    
+    log "Retrieving Log Analytics credentials..."
+    LA_WORKSPACE_ID=$(az monitor log-analytics workspace show \
+        --resource-group "$AZURE_RESOURCE_GROUP" \
+        --workspace-name "$LOG_ANALYTICS_WORKSPACE" \
+        --query "customerId" -o tsv) || error "Failed to get workspace ID"
+    
+    LA_SHARED_KEY=$(az monitor log-analytics workspace get-shared-keys \
+        --resource-group "$AZURE_RESOURCE_GROUP" \
+        --workspace-name "$LOG_ANALYTICS_WORKSPACE" \
+        --query "primarySharedKey" -o tsv) || error "Failed to get shared key"
+    
+    # Create scripts container if it doesn't exist
+    az storage container create \
+        --name "scripts" \
+        --account-name "$STORAGE_ACCOUNT_NAME" \
+        --account-key "$STORAGE_ACCOUNT_KEY" \
+        --output none 2>/dev/null || true
+    
+    # Upload scripts
+    az storage blob upload \
+        --container-name "scripts" \
+        --name "start-fluent-bit.sh" \
+        --file "start-fluent-bit.sh" \
+        --account-name "$STORAGE_ACCOUNT_NAME" \
+        --account-key "$STORAGE_ACCOUNT_KEY" \
+        --overwrite \
+        --output none || error "Failed to upload start-fluent-bit.sh"
+    
+    # Generate SAS URL for the script (valid for 1 year)
+    EXPIRY_DATE=$(date -u -d "1 year" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || date -u -v+1y '+%Y-%m-%dT%H:%MZ' 2>/dev/null)
+    SCRIPT_SAS_URL=$(az storage blob generate-sas \
+        --container-name "scripts" \
+        --name "start-fluent-bit.sh" \
+        --account-name "$STORAGE_ACCOUNT_NAME" \
+        --account-key "$STORAGE_ACCOUNT_KEY" \
+        --permissions r \
+        --expiry "$EXPIRY_DATE" \
+        --full-uri \
+        -o tsv) || error "Failed to generate SAS URL"
+    
+    log "Scripts uploaded successfully"
+fi
 
 # Check if pool already exists
 if az batch pool show --pool-id "$POOL_ID" &>/dev/null; then
@@ -106,6 +170,40 @@ if az batch pool show --pool-id "$POOL_ID" &>/dev/null; then
         log "Using existing pool"
         exit 0
     fi
+fi
+
+# Build start task JSON if logging is enabled
+START_TASK_JSON=""
+if [[ "$ENABLE_LOGGING" == true ]]; then
+    START_TASK_JSON=$(cat << EOF
+  "startTask": {
+    "commandLine": "/bin/bash -c 'chmod +x start-fluent-bit.sh && ./start-fluent-bit.sh'",
+    "resourceFiles": [
+      {
+        "httpUrl": "$SCRIPT_SAS_URL",
+        "filePath": "start-fluent-bit.sh"
+      }
+    ],
+    "waitForSuccess": true,
+    "userIdentity": {
+      "autoUser": {
+        "scope": "pool",
+        "elevationLevel": "admin"
+      }
+    },
+    "environmentSettings": [
+      {
+        "name": "LA_WORKSPACE_ID",
+        "value": "$LA_WORKSPACE_ID"
+      },
+      {
+        "name": "LA_SHARED_KEY",
+        "value": "$LA_SHARED_KEY"
+      }
+    ]
+  },
+EOF
+)
 fi
 
 # Create pool configuration JSON
@@ -135,6 +233,7 @@ POOL_CONFIG=$(cat << EOF
     },
     "nodeAgentSKUId": "batch.node.ubuntu 20.04"
   },
+  $START_TASK_JSON
   "targetDedicatedNodes": $NODE_COUNT,
   "targetLowPriorityNodes": 0,
   "enableAutoScale": false,
