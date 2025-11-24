@@ -104,33 +104,129 @@ if [[ "$ENABLE_LOGGING" == true ]]; then
     log "Uploading logging scripts to blob storage..."
     
     # Generate start-fluent-bit.sh script
-    log "Generating logging scripts..."
+    log "Generating logging scripts with managed identity support..."
+    
+    # Get managed identity client ID from environment
+    if [[ -z "$MANAGED_IDENTITY_CLIENT_ID" ]]; then
+        error "MANAGED_IDENTITY_CLIENT_ID not set in environment"
+    fi
+    
+    # Create token refresh Python script
+    cat > refresh-token.py << PYTHON_EOF
+#!/usr/bin/env python3
+import urllib.request
+import json
+import time
+import sys
+from datetime import datetime
+
+# Ensure unbuffered output
+sys.stdout = open(sys.stdout.fileno(), 'w', buffering=1)
+sys.stderr = open(sys.stderr.fileno(), 'w', buffering=1)
+
+# Azure Instance Metadata Service endpoint for managed identity
+IMDS_ENDPOINT = "http://169.254.169.254/metadata/identity/oauth2/token"
+TOKEN_FILE = "/var/run/fluent-bit-token"
+RESOURCE = "https://monitor.azure.com/"
+CLIENT_ID = "${MANAGED_IDENTITY_CLIENT_ID}"  # User-assigned identity client ID
+
+def get_token():
+    """Get managed identity token from IMDS"""
+    params = f"api-version=2018-02-01&resource={RESOURCE}&client_id={CLIENT_ID}"
+    url = f"{IMDS_ENDPOINT}?{params}"
+    
+    print(f"[{datetime.now()}] Requesting token from IMDS...", flush=True)
+    req = urllib.request.Request(url)
+    req.add_header("Metadata", "true")
+    
+    try:
+        with urllib.request.urlopen(req, timeout=10) as response:
+            data = json.loads(response.read().decode())
+            print(f"[{datetime.now()}] Token received successfully", flush=True)
+            return data["access_token"]
+    except Exception as e:
+        print(f"[{datetime.now()}] Error getting token: {e}", file=sys.stderr, flush=True)
+        return None
+
+def write_token(token):
+    """Write token to file that Fluent Bit can read"""
+    try:
+        with open(TOKEN_FILE, 'w') as f:
+            f.write(f"Bearer {token}")
+        print(f"[{datetime.now()}] Token written to {TOKEN_FILE}", flush=True)
+        return True
+    except Exception as e:
+        print(f"[{datetime.now()}] Error writing token: {e}", file=sys.stderr, flush=True)
+        return False
+
+def main():
+    print(f"[{datetime.now()}] Starting token refresh service with CLIENT_ID={CLIENT_ID}", flush=True)
+    
+    while True:
+        token = get_token()
+        if token:
+            write_token(token)
+            # Refresh every 45 minutes (tokens valid for 1 hour)
+            print(f"[{datetime.now()}] Sleeping for 45 minutes...", flush=True)
+            time.sleep(2700)
+        else:
+            print(f"[{datetime.now()}] Failed to get token, retrying in 60s...", flush=True)
+            time.sleep(60)
+
+if __name__ == "__main__":
+    main()
+PYTHON_EOF
+    
+    chmod +x refresh-token.py
+    
+    # Create main start script
     cat > start-fluent-bit.sh << 'SCRIPT_EOF'
 #!/bin/bash
 set -e
 
-echo "[start-fluent-bit] Starting Fluent Bit setup..."
+echo "[start-fluent-bit] Starting Fluent Bit setup with managed identity..."
 
-# Wait for apt locks to be released
-echo "[start-fluent-bit] Waiting for package manager locks..."
-max_wait=300
-elapsed=0
-while [ $elapsed -lt $max_wait ]; do
-    if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && \
-       ! sudo fuser /var/lib/apt/lists/lock >/dev/null 2>&1 && \
-       ! sudo fuser /var/lib/dpkg/lock >/dev/null 2>&1; then
-        echo "[start-fluent-bit] Package manager is available"
-        break
+# Function to wait for apt locks with aggressive retry
+wait_for_apt() {
+    local max_wait=600  # Increase timeout to 10 minutes
+    local elapsed=0
+    local kill_attempted=false
+    
+    while [ $elapsed -lt $max_wait ]; do
+        if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && \
+           ! sudo fuser /var/lib/apt/lists/lock >/dev/null 2>&1 && \
+           ! sudo fuser /var/lib/dpkg/lock >/dev/null 2>&1; then
+            echo "[start-fluent-bit] Package manager is available"
+            return 0
+        fi
+        
+        # After 5 minutes, try to kill unattended-upgrade processes
+        if [ $elapsed -eq 300 ] && [ "$kill_attempted" = false ]; then
+            echo "[start-fluent-bit] Attempting to stop unattended-upgrade..."
+            sudo killall -9 unattended-upgrade apt apt-get 2>/dev/null || true
+            sudo rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock 2>/dev/null || true
+            sudo dpkg --configure -a 2>/dev/null || true
+            kill_attempted=true
+            sleep 5
+            continue
+        fi
+        
+        echo "[start-fluent-bit] Waiting for package manager... ($elapsed/$max_wait seconds)"
+        sleep 10
+        elapsed=$((elapsed + 10))
+    done
+    
+    if [ $elapsed -ge $max_wait ]; then
+        echo "[start-fluent-bit] ERROR: Timeout waiting for package manager locks"
+        return 1
     fi
-    echo "[start-fluent-bit] Waiting for other software managers to finish... ($elapsed/$max_wait seconds)"
-    sleep 10
-    elapsed=$((elapsed + 10))
-done
+    
+    return 0
+}
 
-if [ $elapsed -ge $max_wait ]; then
-    echo "[start-fluent-bit] ERROR: Timeout waiting for package manager locks"
-    exit 1
-fi
+# Wait for apt to be available
+echo "[start-fluent-bit] Waiting for package manager locks..."
+wait_for_apt || exit 1
 
 # Detect Ubuntu codename
 UBUNTU_CODENAME=$(lsb_release -cs)
@@ -141,19 +237,97 @@ echo "[start-fluent-bit] Installing Fluent Bit..."
 curl https://packages.fluentbit.io/fluentbit.key | sudo gpg --dearmor -o /usr/share/keyrings/fluentbit-keyring.gpg
 echo "deb [signed-by=/usr/share/keyrings/fluentbit-keyring.gpg] https://packages.fluentbit.io/ubuntu/${UBUNTU_CODENAME} ${UBUNTU_CODENAME} main" | sudo tee /etc/apt/sources.list.d/fluent-bit.list
 
-sudo apt-get update
-sudo apt-get install -y fluent-bit
+# Retry apt-get commands with wait between attempts
+retry_apt() {
+    local max_retries=5
+    local retry=0
+    while [ $retry -lt $max_retries ]; do
+        if "$@"; then
+            return 0
+        fi
+        retry=$((retry + 1))
+        if [ $retry -lt $max_retries ]; then
+            echo "[start-fluent-bit] Command failed, waiting 30s before retry $retry/$max_retries..."
+            sleep 30
+            # Try to clear locks again
+            sudo killall -9 unattended-upgrade apt apt-get dpkg 2>/dev/null || true
+            sudo rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock 2>/dev/null || true
+            sudo dpkg --configure -a 2>/dev/null || true
+            sleep 10
+        fi
+    done
+    echo "[start-fluent-bit] ERROR: Command failed after $max_retries attempts"
+    return 1
+}
 
-# Create Fluent Bit configuration
-echo "[start-fluent-bit] Creating Fluent Bit configuration..."
+retry_apt sudo apt-get update || exit 1
+retry_apt sudo apt-get install -y fluent-bit python3-pip || exit 1
+
+# Note: Docker daemon keeps default json-file log driver for Batch system containers.
+# Task containers explicitly use fluentd driver via --log-driver in containerRunOptions.
+echo "[start-fluent-bit] Docker daemon using default configuration (no changes needed)"
+
+# Install Python requests for token refresh
+echo "[start-fluent-bit] Installing Python dependencies..."
+sudo pip3 install --break-system-packages requests 2>/dev/null || sudo pip3 install requests
+
+# Copy refresh token script
+sudo cp refresh-token.py /usr/local/bin/refresh-token.py
+sudo chmod +x /usr/local/bin/refresh-token.py
+
+# Create directory for Fluent Bit configuration
+echo "[start-fluent-bit] Creating Fluent Bit configuration directory..."
 sudo mkdir -p /etc/fluent-bit
+echo "[start-fluent-bit] Configuration directory created"
 
-# Create the configuration file with proper formatting
-sudo tee /etc/fluent-bit/fluent-bit.conf > /dev/null << 'EOF'
+# Create wrapper script for Fluent Bit with dynamic token injection
+sudo tee /usr/local/bin/fluent-bit-with-auth.sh > /dev/null << 'WRAPPER_EOF'
+#!/bin/bash
+TOKEN_FILE="/var/run/fluent-bit-token"
+CONFIG_FILE="/etc/fluent-bit/fluent-bit.conf"
+LOG_FILE="/var/log/fluent-bit-wrapper.log"
+
+exec >> "$LOG_FILE" 2>&1
+
+echo "[$(date)] Starting Fluent Bit wrapper..."
+echo "[$(date)] DCE_HOST: ${DCE_HOST}"
+echo "[$(date)] DCR_IMMUTABLE_ID: ${DCR_IMMUTABLE_ID}"
+
+# Wait for token file to exist
+echo "[$(date)] Waiting for authentication token..."
+timeout=60
+elapsed=0
+while [ ! -f "$TOKEN_FILE" ]; do
+    if [ $elapsed -ge $timeout ]; then
+        echo "[$(date)] ERROR: Timeout waiting for token file"
+        exit 1
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+done
+
+echo "[$(date)] Token file found"
+echo "[$(date)] Token content: $(cat "$TOKEN_FILE" | head -c 50)..."
+
+# Function to update config with current token
+update_config() {
+    echo "[$(date)] Updating Fluent Bit configuration..."
+    local auth_token
+    auth_token=$(cat "$TOKEN_FILE")
+    
+    if [ -z "$auth_token" ]; then
+        echo "[$(date)] ERROR: Token is empty!"
+        return 1
+    fi
+    
+    echo "[$(date)] Creating config with DCE_HOST=${DCE_HOST} and DCR_IMMUTABLE_ID=${DCR_IMMUTABLE_ID}"
+    
+    cat > "$CONFIG_FILE" <<'FBEOF'
 [SERVICE]
     Flush        5
     Daemon       Off
     Log_Level    info
+    Log_File     /var/log/fluent-bit.log
 
 [INPUT]
     Name         forward
@@ -177,47 +351,160 @@ sudo tee /etc/fluent-bit/fluent-bit.conf > /dev/null << 'EOF'
     Add       source                batch_container
 
 [OUTPUT]
-    Name              azure
+    Name              http
     Match             docker.*
-    Customer_ID       ${LA_WORKSPACE_ID}
-    Shared_Key        ${LA_SHARED_KEY}
-    Log_Type          BatchContainerLogs
-    Time_Key          TimeGenerated
-    Time_Generated    On
-EOF
+FBEOF
+    echo "    Host              ${DCE_HOST}" >> "$CONFIG_FILE"
+    echo "    Port              443" >> "$CONFIG_FILE"
+    echo "    URI               /dataCollectionRules/${DCR_IMMUTABLE_ID}/streams/Custom-BatchContainerLogs_CL?api-version=2023-01-01" >> "$CONFIG_FILE"
+    cat >> "$CONFIG_FILE" <<'FBEOF'
+    Format            json
+    tls               On
+    tls.verify        On
+    Header            Content-Type application/json
+FBEOF
+    echo "    Header            Authorization ${auth_token}" >> "$CONFIG_FILE"
+    echo "[$(date)] Configuration written to $CONFIG_FILE"
+    return 0
+}
 
-echo "[start-fluent-bit] Configuration created"
+# Initial config creation
+if ! update_config; then
+    echo "[$(date)] ERROR: Failed to create initial configuration"
+    exit 1
+fi
 
-# Create systemd service for Fluent Bit
-echo "[start-fluent-bit] Creating systemd service..."
-sudo tee /etc/systemd/system/fluent-bit.service > /dev/null << EOF
+echo "[$(date)] Starting Fluent Bit..."
+# Start Fluent Bit and keep it running
+/opt/fluent-bit/bin/fluent-bit -c /etc/fluent-bit/fluent-bit.conf &
+FB_PID=$!
+echo "[$(date)] Fluent Bit started with PID $FB_PID"
+
+# Wait a moment and check if it's still running
+sleep 3
+if ! kill -0 $FB_PID 2>/dev/null; then
+    echo "[$(date)] ERROR: Fluent Bit exited immediately!"
+    echo "[$(date)] Fluent Bit log:"
+    tail -20 /var/log/fluent-bit.log 2>/dev/null || echo "No log file"
+    exit 1
+fi
+
+echo "[$(date)] Fluent Bit is running, monitoring for token changes..."
+
+# Monitor for token changes
+while true; do
+    if ! kill -0 $FB_PID 2>/dev/null; then
+        echo "[$(date)] Fluent Bit process died, restarting..."
+        update_config
+        /opt/fluent-bit/bin/fluent-bit -c /etc/fluent-bit/fluent-bit.conf &
+        FB_PID=$!
+        echo "[$(date)] Fluent Bit restarted with PID $FB_PID"
+        sleep 3
+        continue
+    fi
+    
+    # Wait for token file changes
+    inotifywait -e modify -t 2700 "$TOKEN_FILE" 2>/dev/null
+    if [ $? -eq 0 ]; then
+        echo "[$(date)] Token file modified, restarting Fluent Bit..."
+        kill $FB_PID 2>/dev/null || true
+        wait $FB_PID 2>/dev/null || true
+        update_config
+        /opt/fluent-bit/bin/fluent-bit -c /etc/fluent-bit/fluent-bit.conf &
+        FB_PID=$!
+        echo "[$(date)] Fluent Bit restarted with PID $FB_PID"
+        sleep 3
+    fi
+done
+WRAPPER_EOF
+
+sudo chmod +x /usr/local/bin/fluent-bit-with-auth.sh
+
+# Install inotify-tools for token monitoring
+retry_apt sudo apt-get install -y inotify-tools || exit 1
+
+# Create systemd service for token refresh
+echo "[start-fluent-bit] Creating token refresh service..."
+sudo tee /etc/systemd/system/fluent-bit-token-refresh.service > /dev/null << 'TOKENSERVICE_EOF'
 [Unit]
-Description=Fluent Bit
-After=network.target
+Description=Fluent Bit Token Refresh Service
+Before=fluent-bit.service
 
 [Service]
 Type=simple
-Environment="LA_WORKSPACE_ID=${LA_WORKSPACE_ID}"
-Environment="LA_SHARED_KEY=${LA_SHARED_KEY}"
-ExecStart=/opt/fluent-bit/bin/fluent-bit -c /etc/fluent-bit/fluent-bit.conf
+ExecStart=/usr/bin/python3 /usr/local/bin/refresh-token.py
 Restart=always
 RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
-EOF
+TOKENSERVICE_EOF
 
-# Enable and start Fluent Bit
-echo "[start-fluent-bit] Starting Fluent Bit service..."
+# Create systemd service for Fluent Bit
+echo "[start-fluent-bit] Creating Fluent Bit service..."
+sudo tee /etc/systemd/system/fluent-bit.service > /dev/null << FBSERVICE_EOF
+[Unit]
+Description=Fluent Bit with Managed Identity Auth
+After=network.target fluent-bit-token-refresh.service
+Requires=fluent-bit-token-refresh.service
+
+[Service]
+Type=simple
+Environment="DCE_HOST=${DCE_HOST}"
+Environment="DCR_IMMUTABLE_ID=${DCR_IMMUTABLE_ID}"
+ExecStart=/usr/local/bin/fluent-bit-with-auth.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+FBSERVICE_EOF
+
+# Start services
+echo "[start-fluent-bit] Starting services..."
 sudo systemctl daemon-reload
+sudo systemctl enable fluent-bit-token-refresh
+sudo systemctl start fluent-bit-token-refresh
+
+# Wait for first token
+echo "[start-fluent-bit] Waiting for initial token..."
+sleep 10
+
 sudo systemctl enable fluent-bit
-sudo systemctl restart fluent-bit
+sudo systemctl start fluent-bit
 
 # Check status
-if sudo systemctl is-active --quiet fluent-bit; then
-    echo "[start-fluent-bit] Fluent Bit is running successfully"
+sleep 5
+if sudo systemctl is-active --quiet fluent-bit-token-refresh && sudo systemctl is-active --quiet fluent-bit; then
+    echo "[start-fluent-bit] Services are running successfully"
+    
+    # Check if token file exists
+    if [ -f /var/run/fluent-bit-token ]; then
+        echo "[start-fluent-bit] Token file exists"
+    else
+        echo "[start-fluent-bit] WARNING: Token file does not exist yet!"
+        echo "[start-fluent-bit] Token refresh service logs:"
+        sudo journalctl -u fluent-bit-token-refresh --no-pager -n 50
+        echo "[start-fluent-bit] Checking if IMDS endpoint is accessible..."
+        curl -s -H "Metadata:true" "http://169.254.169.254/metadata/instance?api-version=2021-02-01" > /dev/null && echo "IMDS accessible" || echo "IMDS not accessible"
+    fi
+    
+    # Verify Fluent Bit is actually listening on port 24224
+    sleep 2
+    if sudo ss -tlnp | grep -q ':24224'; then
+        echo "[start-fluent-bit] Fluent Bit is listening on port 24224"
+    else
+        echo "[start-fluent-bit] WARNING: Fluent Bit service is active but not listening on port 24224!"
+        echo "[start-fluent-bit] Checking process status..."
+        sudo ps aux | grep fluent-bit | grep -v grep || echo "No fluent-bit process found"
+        echo "[start-fluent-bit] Checking wrapper log..."
+        sudo tail -30 /var/log/fluent-bit-wrapper.log 2>/dev/null || echo "No wrapper log"
+        echo "[start-fluent-bit] Checking fluent-bit log..."
+        sudo tail -30 /var/log/fluent-bit.log 2>/dev/null || echo "No fluent-bit log"
+    fi
 else
-    echo "[start-fluent-bit] ERROR: Fluent Bit failed to start"
+    echo "[start-fluent-bit] ERROR: Service startup failed"
+    sudo systemctl status fluent-bit-token-refresh
     sudo systemctl status fluent-bit
     exit 1
 fi
@@ -229,8 +516,8 @@ SCRIPT_EOF
     log "Scripts generated successfully"
     
     # Check if scripts exist
-    if [[ ! -f "start-fluent-bit.sh" ]]; then
-        error "start-fluent-bit.sh not found"
+    if [[ ! -f "start-fluent-bit.sh" ]] || [[ ! -f "refresh-token.py" ]]; then
+        error "Generated scripts not found"
     fi
     
     # Get Log Analytics workspace details
@@ -238,16 +525,10 @@ SCRIPT_EOF
         error "LOG_ANALYTICS_WORKSPACE not set in environment"
     fi
     
-    log "Retrieving Log Analytics credentials..."
-    LA_WORKSPACE_ID=$(az monitor log-analytics workspace show \
-        --resource-group "$AZURE_RESOURCE_GROUP" \
-        --workspace-name "$LOG_ANALYTICS_WORKSPACE" \
-        --query "customerId" -o tsv) || error "Failed to get workspace ID"
-    
-    LA_SHARED_KEY=$(az monitor log-analytics workspace get-shared-keys \
-        --resource-group "$AZURE_RESOURCE_GROUP" \
-        --workspace-name "$LOG_ANALYTICS_WORKSPACE" \
-        --query "primarySharedKey" -o tsv) || error "Failed to get shared key"
+    log "Using Data Collection Rule for managed identity authentication..."
+    if [[ -z "$DCE_HOST" ]] || [[ -z "$DCR_IMMUTABLE_ID" ]]; then
+        error "DCE_HOST and DCR_IMMUTABLE_ID must be set in environment (run deploy.sh with latest version)"
+    fi
     
     # Create scripts container if it doesn't exist
     az storage container create \
@@ -256,7 +537,7 @@ SCRIPT_EOF
         --account-key "$STORAGE_ACCOUNT_KEY" \
         --output none 2>/dev/null || true
     
-    # Upload scripts
+    # Upload both scripts
     az storage blob upload \
         --container-name "scripts" \
         --name "start-fluent-bit.sh" \
@@ -266,8 +547,18 @@ SCRIPT_EOF
         --overwrite \
         --output none || error "Failed to upload start-fluent-bit.sh"
     
-    # Generate SAS URL for the script (valid for 1 year)
+    az storage blob upload \
+        --container-name "scripts" \
+        --name "refresh-token.py" \
+        --file "refresh-token.py" \
+        --account-name "$STORAGE_ACCOUNT_NAME" \
+        --account-key "$STORAGE_ACCOUNT_KEY" \
+        --overwrite \
+        --output none || error "Failed to upload refresh-token.py"
+    
+    # Generate SAS URLs for both scripts (valid for 1 year)
     EXPIRY_DATE=$(date -u -d "1 year" '+%Y-%m-%dT%H:%MZ' 2>/dev/null || date -u -v+1y '+%Y-%m-%dT%H:%MZ' 2>/dev/null)
+    
     SCRIPT_SAS_URL=$(az storage blob generate-sas \
         --container-name "scripts" \
         --name "start-fluent-bit.sh" \
@@ -276,7 +567,17 @@ SCRIPT_EOF
         --permissions r \
         --expiry "$EXPIRY_DATE" \
         --full-uri \
-        -o tsv) || error "Failed to generate SAS URL"
+        -o tsv) || error "Failed to generate SAS URL for start-fluent-bit.sh"
+    
+    PYTHON_SCRIPT_SAS_URL=$(az storage blob generate-sas \
+        --container-name "scripts" \
+        --name "refresh-token.py" \
+        --account-name "$STORAGE_ACCOUNT_NAME" \
+        --account-key "$STORAGE_ACCOUNT_KEY" \
+        --permissions r \
+        --expiry "$EXPIRY_DATE" \
+        --full-uri \
+        -o tsv) || error "Failed to generate SAS URL for refresh-token.py"
     
     log "Scripts uploaded successfully"
 fi
@@ -307,6 +608,10 @@ if [[ "$ENABLE_LOGGING" == true ]]; then
       {
         "httpUrl": "$SCRIPT_SAS_URL",
         "filePath": "start-fluent-bit.sh"
+      },
+      {
+        "httpUrl": "$PYTHON_SCRIPT_SAS_URL",
+        "filePath": "refresh-token.py"
       }
     ],
     "waitForSuccess": true,
@@ -318,12 +623,12 @@ if [[ "$ENABLE_LOGGING" == true ]]; then
     },
     "environmentSettings": [
       {
-        "name": "LA_WORKSPACE_ID",
-        "value": "$LA_WORKSPACE_ID"
+        "name": "DCE_HOST",
+        "value": "$DCE_HOST"
       },
       {
-        "name": "LA_SHARED_KEY",
-        "value": "$LA_SHARED_KEY"
+        "name": "DCR_IMMUTABLE_ID",
+        "value": "$DCR_IMMUTABLE_ID"
       }
     ]
   },
@@ -332,6 +637,7 @@ EOF
 fi
 
 # Create pool configuration JSON
+# Note: Managed identity will be assigned after pool creation using az resource update
 POOL_CONFIG=$(cat << EOF
 {
   "id": "$POOL_ID",
@@ -376,12 +682,144 @@ POOL_CONFIG_FILE=$(mktemp)
 trap "rm -f $POOL_CONFIG_FILE" EXIT
 echo "$POOL_CONFIG" > "$POOL_CONFIG_FILE"
 
-log "Creating pool (this may take several minutes)..."
-az batch pool create \
-    --json-file "$POOL_CONFIG_FILE" || error "Failed to create pool"
-
-log "Pool creation initiated successfully!"
-echo
+# Create ARM template for pool with managed identity
+if [[ "$ENABLE_LOGGING" == true ]] && [[ -n "$MANAGED_IDENTITY_ID" ]]; then
+    log "Creating pool using ARM template with managed identity..."
+    
+    # Build start task section for ARM
+    if [[ -n "$START_TASK_JSON" ]]; then
+        # Convert the Batch JSON format to ARM format
+        START_TASK_ARM=$(cat << EOF
+        "startTask": {
+          "commandLine": "/bin/bash -c 'chmod +x start-fluent-bit.sh && ./start-fluent-bit.sh'",
+          "resourceFiles": [
+            {
+              "httpUrl": "$SCRIPT_SAS_URL",
+              "filePath": "start-fluent-bit.sh"
+            },
+            {
+              "httpUrl": "$PYTHON_SCRIPT_SAS_URL",
+              "filePath": "refresh-token.py"
+            }
+          ],
+          "waitForSuccess": true,
+          "userIdentity": {
+            "autoUser": {
+              "scope": "pool",
+              "elevationLevel": "admin"
+            }
+          },
+          "environmentSettings": [
+            {
+              "name": "DCE_HOST",
+              "value": "$DCE_HOST"
+            },
+            {
+              "name": "DCR_IMMUTABLE_ID",
+              "value": "$DCR_IMMUTABLE_ID"
+            }
+          ]
+        },
+EOF
+)
+    else
+        START_TASK_ARM=""
+    fi
+    
+    # Create ARM template
+    ARM_TEMPLATE=$(mktemp)
+    cat > "$ARM_TEMPLATE" << EOF
+{
+  "\$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {},
+  "resources": [
+    {
+      "type": "Microsoft.Batch/batchAccounts/pools",
+      "apiVersion": "2023-05-01",
+      "name": "$BATCH_ACCOUNT_NAME/$POOL_ID",
+      "properties": {
+        "vmSize": "$VM_SIZE",
+        "interNodeCommunication": "Disabled",
+        "taskSlotsPerNode": 1,
+        "taskSchedulingPolicy": {
+          "nodeFillType": "Spread"
+        },
+        "deploymentConfiguration": {
+          "virtualMachineConfiguration": {
+            "imageReference": {
+              "publisher": "microsoft-azure-batch",
+              "offer": "ubuntu-server-container",
+              "sku": "20-04-lts",
+              "version": "latest"
+            },
+            "containerConfiguration": {
+              "type": "DockerCompatible",
+              "containerImageNames": [
+                "$IMAGE_NAME"
+              ],
+              "containerRegistries": [
+                {
+                  "registryServer": "$ACR_LOGIN_SERVER",
+                  "username": "$ACR_USERNAME",
+                  "password": "$ACR_PASSWORD"
+                }
+              ]
+            },
+            "nodeAgentSkuId": "batch.node.ubuntu 20.04"
+          }
+        },
+        $START_TASK_ARM
+        "scaleSettings": {
+          "fixedScale": {
+            "targetDedicatedNodes": $NODE_COUNT,
+            "targetLowPriorityNodes": 0
+          }
+        }
+      },
+      "identity": {
+        "type": "UserAssigned",
+        "userAssignedIdentities": {
+          "$MANAGED_IDENTITY_ID": {}
+        }
+      }
+    }
+  ]
+}
+EOF
+    
+    trap "rm -f $POOL_CONFIG_FILE $ARM_TEMPLATE" EXIT
+    
+    log "Deploying pool via ARM template..."
+    DEPLOYMENT_NAME="pool-${POOL_ID}-$(date +%s)"
+    
+    az deployment group create \
+        --resource-group "$AZURE_RESOURCE_GROUP" \
+        --name "$DEPLOYMENT_NAME" \
+        --template-file "$ARM_TEMPLATE" \
+        --output none || error "Failed to deploy pool via ARM template"
+    
+    log "Pool created successfully with managed identity!"
+    
+    # Verify the identity was assigned
+    log "Verifying managed identity assignment..."
+    POOL_IDENTITY=$(az batch pool show \
+        --pool-id "$POOL_ID" \
+        --query "identity" -o json 2>/dev/null || echo "{}")
+    
+    if echo "$POOL_IDENTITY" | grep -q "UserAssigned"; then
+        log "User-assigned managed identity verified successfully!"
+    else
+        warn "Could not verify managed identity assignment"
+    fi
+else
+    # Create pool without managed identity using standard Batch API
+    log "Creating pool (this may take several minutes)..."
+    az batch pool create \
+        --json-file "$POOL_CONFIG_FILE" || error "Failed to create pool"
+    
+    log "Pool created successfully!"
+fi
 
 log "Waiting for nodes to be ready..."
 MAX_WAIT=300  # 5 minutes

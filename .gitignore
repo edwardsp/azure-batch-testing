@@ -2,6 +2,7 @@
 batch-env.sh
 fluent-bit.conf
 start-fluent-bit.sh
+refresh-token.py
 
 # Results
 results/

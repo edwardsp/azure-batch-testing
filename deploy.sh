@@ -232,6 +232,216 @@ az monitor diagnostic-settings create \
     --metrics '[{"category": "AllMetrics", "enabled": true}]' \
     --output none 2>/dev/null || warn "Failed to configure diagnostics (may not be supported in this region)"
 
+# Create Data Collection Endpoint for managed identity logging
+log "Creating Data Collection Endpoint: dce-${RANDOM_SUFFIX}"
+az monitor data-collection endpoint create \
+    --name "dce-${RANDOM_SUFFIX}" \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --location "$LOCATION" \
+    --public-network-access Enabled \
+    --output none || error "Failed to create Data Collection Endpoint"
+
+DCE_LOGS_ENDPOINT=$(az monitor data-collection endpoint show \
+    --name "dce-${RANDOM_SUFFIX}" \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --query "logsIngestion.endpoint" -o tsv)
+
+DCE_HOST=$(echo "$DCE_LOGS_ENDPOINT" | sed 's|https://||' | sed 's|/.*||')
+
+log "Data Collection Endpoint created: $DCE_HOST"
+
+# Create custom table in Log Analytics for DCR
+log "Creating custom table: BatchContainerLogs_CL"
+
+# Get workspace details
+WORKSPACE_ID=$(az monitor log-analytics workspace show \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --name "$LOG_ANALYTICS_NAME" \
+    --query "customerId" -o tsv)
+
+LA_WORKSPACE_RESOURCE_ID="/subscriptions/$(az account show --query id -o tsv)/resourceGroups/$RESOURCE_GROUP_NAME/providers/Microsoft.OperationalInsights/workspaces/$LOG_ANALYTICS_NAME"
+
+# Create table using Azure REST API (more reliable for DCR tables)
+log "Creating table via REST API..."
+
+TABLE_SCHEMA='{
+  "properties": {
+    "schema": {
+      "name": "BatchContainerLogs_CL",
+      "columns": [
+        {"name": "TimeGenerated", "type": "datetime"},
+        {"name": "batch_job_id", "type": "string"},
+        {"name": "batch_task_id", "type": "string"},
+        {"name": "batch_pool_id", "type": "string"},
+        {"name": "log", "type": "string"},
+        {"name": "source", "type": "string"},
+        {"name": "container_id", "type": "string"},
+        {"name": "container_name", "type": "string"}
+      ]
+    }
+  }
+}'
+
+az rest \
+    --method PUT \
+    --uri "${LA_WORKSPACE_RESOURCE_ID}/tables/BatchContainerLogs_CL?api-version=2021-12-01-preview" \
+    --body "$TABLE_SCHEMA" \
+    --output none 2>/dev/null || log "Table may already exist or creation pending"
+
+# Wait for table to be ready
+log "Waiting for table to be ready..."
+sleep 10
+
+# Verify table exists
+TABLE_CHECK=$(az rest \
+    --method GET \
+    --uri "${LA_WORKSPACE_RESOURCE_ID}/tables/BatchContainerLogs_CL?api-version=2021-12-01-preview" \
+    --query "name" -o tsv 2>/dev/null || echo "")
+
+if [[ -n "$TABLE_CHECK" ]]; then
+    log "Custom table verified: $TABLE_CHECK"
+else
+    warn "Table not yet confirmed - proceeding anyway (may need retry)"
+fi
+
+# Create Data Collection Rule
+log "Creating Data Collection Rule: dcr-batch-logs-${RANDOM_SUFFIX}"
+LA_WORKSPACE_RESOURCE_ID="/subscriptions/$(az account show --query id -o tsv)/resourceGroups/$RESOURCE_GROUP_NAME/providers/Microsoft.OperationalInsights/workspaces/$LOG_ANALYTICS_NAME"
+DCE_RESOURCE_ID="/subscriptions/$(az account show --query id -o tsv)/resourceGroups/$RESOURCE_GROUP_NAME/providers/Microsoft.Insights/dataCollectionEndpoints/dce-${RANDOM_SUFFIX}"
+
+cat > /tmp/dcr-config-${RANDOM_SUFFIX}.json << DCREOF
+{
+  "location": "$LOCATION",
+  "properties": {
+    "dataCollectionEndpointId": "$DCE_RESOURCE_ID",
+    "streamDeclarations": {
+      "Custom-BatchContainerLogs_CL": {
+        "columns": [
+          {"name": "TimeGenerated", "type": "datetime"},
+          {"name": "batch_job_id", "type": "string"},
+          {"name": "batch_task_id", "type": "string"},
+          {"name": "batch_pool_id", "type": "string"},
+          {"name": "log", "type": "string"},
+          {"name": "source", "type": "string"},
+          {"name": "container_id", "type": "string"},
+          {"name": "container_name", "type": "string"}
+        ]
+      }
+    },
+    "destinations": {
+      "logAnalytics": [
+        {
+          "workspaceResourceId": "$LA_WORKSPACE_RESOURCE_ID",
+          "name": "workspace"
+        }
+      ]
+    },
+    "dataFlows": [
+      {
+        "streams": ["Custom-BatchContainerLogs_CL"],
+        "destinations": ["workspace"],
+        "transformKql": "source",
+        "outputStream": "Custom-BatchContainerLogs_CL"
+      }
+    ]
+  }
+}
+DCREOF
+
+az monitor data-collection rule create \
+    --name "dcr-batch-logs-${RANDOM_SUFFIX}" \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --rule-file "/tmp/dcr-config-${RANDOM_SUFFIX}.json" \
+    --output none || error "Failed to create Data Collection Rule"
+
+DCR_IMMUTABLE_ID=$(az monitor data-collection rule show \
+    --name "dcr-batch-logs-${RANDOM_SUFFIX}" \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --query "immutableId" -o tsv)
+
+DCR_RESOURCE_ID="/subscriptions/$(az account show --query id -o tsv)/resourceGroups/$RESOURCE_GROUP_NAME/providers/Microsoft.Insights/dataCollectionRules/dcr-batch-logs-${RANDOM_SUFFIX}"
+
+rm -f "/tmp/dcr-config-${RANDOM_SUFFIX}.json"
+
+log "Data Collection Rule created with ID: $DCR_IMMUTABLE_ID"
+
+# Create user-assigned managed identity for Batch pool nodes
+log "Creating user-assigned managed identity for Batch pool nodes..."
+MANAGED_IDENTITY_NAME="batch-node-identity-${RANDOM_SUFFIX}"
+
+az identity create \
+    --name "$MANAGED_IDENTITY_NAME" \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --location "$LOCATION" \
+    --output none || error "Failed to create managed identity"
+
+MANAGED_IDENTITY_ID=$(az identity show \
+    --name "$MANAGED_IDENTITY_NAME" \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --query "id" -o tsv)
+
+MANAGED_IDENTITY_PRINCIPAL_ID=$(az identity show \
+    --name "$MANAGED_IDENTITY_NAME" \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --query "principalId" -o tsv)
+
+MANAGED_IDENTITY_CLIENT_ID=$(az identity show \
+    --name "$MANAGED_IDENTITY_NAME" \
+    --resource-group "$RESOURCE_GROUP_NAME" \
+    --query "clientId" -o tsv)
+
+log "Managed identity created: $MANAGED_IDENTITY_NAME"
+log "Principal ID: $MANAGED_IDENTITY_PRINCIPAL_ID"
+
+# Wait for identity to propagate in Azure AD
+log "Waiting for managed identity to propagate in Azure AD..."
+sleep 30
+
+# Grant managed identity access to DCR with retry
+log "Granting managed identity 'Monitoring Metrics Publisher' role on DCR..."
+log "  Assignee (Principal ID): $MANAGED_IDENTITY_PRINCIPAL_ID"
+log "  Scope (DCR): $DCR_RESOURCE_ID"
+
+retry_count=0
+max_retries=5
+role_assigned=false
+
+while [ $retry_count -lt $max_retries ]; do
+    retry_count=$((retry_count + 1))
+    log "Attempt $retry_count/$max_retries..."
+    
+    if az role assignment create \
+        --assignee "$MANAGED_IDENTITY_PRINCIPAL_ID" \
+        --role "Monitoring Metrics Publisher" \
+        --scope "$DCR_RESOURCE_ID" \
+        --output none 2>&1; then
+        log "✓ Role assignment created successfully"
+        role_assigned=true
+        break
+    else
+        exit_code=$?
+        if [ $exit_code -eq 0 ] || echo "$output" | grep -q "already exists"; then
+            log "✓ Role assignment already exists"
+            role_assigned=true
+            break
+        fi
+        
+        if [ $retry_count -lt $max_retries ]; then
+            log "  Role assignment failed, retrying in 15 seconds..."
+            sleep 15
+        fi
+    fi
+done
+
+if [ "$role_assigned" = false ]; then
+    error "Failed to create role assignment after $max_retries attempts"
+fi
+
+log "Waiting for role assignment to propagate..."
+sleep 30
+
+log "Managed identity configuration complete"
+
 # Get Batch account details
 BATCH_ENDPOINT=$(az batch account show \
     --name "$BATCH_ACCOUNT_NAME" \
@@ -271,6 +481,16 @@ export ACR_PASSWORD="$ACR_PASSWORD"
 # Log Analytics
 export LOG_ANALYTICS_WORKSPACE="$LOG_ANALYTICS_NAME"
 export LOG_ANALYTICS_ID="$LOG_ANALYTICS_ID"
+
+# Data Collection Rule (for managed identity logging)
+export DCE_HOST="$DCE_HOST"
+export DCR_IMMUTABLE_ID="$DCR_IMMUTABLE_ID"
+export DCR_RESOURCE_ID="$DCR_RESOURCE_ID"
+
+# Managed Identity (for Batch pool nodes)
+export MANAGED_IDENTITY_NAME="$MANAGED_IDENTITY_NAME"
+export MANAGED_IDENTITY_ID="$MANAGED_IDENTITY_ID"
+export MANAGED_IDENTITY_CLIENT_ID="$MANAGED_IDENTITY_CLIENT_ID"
 
 # Pool Configuration
 export BATCH_POOL_VM_SIZE="$BATCH_POOL_VM_SIZE"
