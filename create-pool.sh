@@ -103,6 +103,131 @@ az batch account login \
 if [[ "$ENABLE_LOGGING" == true ]]; then
     log "Uploading logging scripts to blob storage..."
     
+    # Generate start-fluent-bit.sh script
+    log "Generating logging scripts..."
+    cat > start-fluent-bit.sh << 'SCRIPT_EOF'
+#!/bin/bash
+set -e
+
+echo "[start-fluent-bit] Starting Fluent Bit setup..."
+
+# Wait for apt locks to be released
+echo "[start-fluent-bit] Waiting for package manager locks..."
+max_wait=300
+elapsed=0
+while [ $elapsed -lt $max_wait ]; do
+    if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && \
+       ! sudo fuser /var/lib/apt/lists/lock >/dev/null 2>&1 && \
+       ! sudo fuser /var/lib/dpkg/lock >/dev/null 2>&1; then
+        echo "[start-fluent-bit] Package manager is available"
+        break
+    fi
+    echo "[start-fluent-bit] Waiting for other software managers to finish... ($elapsed/$max_wait seconds)"
+    sleep 10
+    elapsed=$((elapsed + 10))
+done
+
+if [ $elapsed -ge $max_wait ]; then
+    echo "[start-fluent-bit] ERROR: Timeout waiting for package manager locks"
+    exit 1
+fi
+
+# Detect Ubuntu codename
+UBUNTU_CODENAME=$(lsb_release -cs)
+echo "[start-fluent-bit] Detected Ubuntu codename: $UBUNTU_CODENAME"
+
+# Install Fluent Bit
+echo "[start-fluent-bit] Installing Fluent Bit..."
+curl https://packages.fluentbit.io/fluentbit.key | sudo gpg --dearmor -o /usr/share/keyrings/fluentbit-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/fluentbit-keyring.gpg] https://packages.fluentbit.io/ubuntu/${UBUNTU_CODENAME} ${UBUNTU_CODENAME} main" | sudo tee /etc/apt/sources.list.d/fluent-bit.list
+
+sudo apt-get update
+sudo apt-get install -y fluent-bit
+
+# Create Fluent Bit configuration
+echo "[start-fluent-bit] Creating Fluent Bit configuration..."
+sudo mkdir -p /etc/fluent-bit
+
+# Create the configuration file with proper formatting
+sudo tee /etc/fluent-bit/fluent-bit.conf > /dev/null << 'EOF'
+[SERVICE]
+    Flush        5
+    Daemon       Off
+    Log_Level    info
+
+[INPUT]
+    Name         forward
+    Listen       0.0.0.0
+    Port         24224
+    Tag          docker.*
+
+[FILTER]
+    Name         nest
+    Match        docker.*
+    Operation    lift
+    Nested_under attrs
+    Add_prefix   attrs_
+
+[FILTER]
+    Name      modify
+    Match     docker.*
+    Rename    attrs_batch_job_id   batch_job_id
+    Rename    attrs_batch_task_id  batch_task_id
+    Rename    attrs_batch_pool_id  batch_pool_id
+    Add       source                batch_container
+
+[OUTPUT]
+    Name              azure
+    Match             docker.*
+    Customer_ID       ${LA_WORKSPACE_ID}
+    Shared_Key        ${LA_SHARED_KEY}
+    Log_Type          BatchContainerLogs
+    Time_Key          TimeGenerated
+    Time_Generated    On
+EOF
+
+echo "[start-fluent-bit] Configuration created"
+
+# Create systemd service for Fluent Bit
+echo "[start-fluent-bit] Creating systemd service..."
+sudo tee /etc/systemd/system/fluent-bit.service > /dev/null << EOF
+[Unit]
+Description=Fluent Bit
+After=network.target
+
+[Service]
+Type=simple
+Environment="LA_WORKSPACE_ID=${LA_WORKSPACE_ID}"
+Environment="LA_SHARED_KEY=${LA_SHARED_KEY}"
+ExecStart=/opt/fluent-bit/bin/fluent-bit -c /etc/fluent-bit/fluent-bit.conf
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Enable and start Fluent Bit
+echo "[start-fluent-bit] Starting Fluent Bit service..."
+sudo systemctl daemon-reload
+sudo systemctl enable fluent-bit
+sudo systemctl restart fluent-bit
+
+# Check status
+if sudo systemctl is-active --quiet fluent-bit; then
+    echo "[start-fluent-bit] Fluent Bit is running successfully"
+else
+    echo "[start-fluent-bit] ERROR: Fluent Bit failed to start"
+    sudo systemctl status fluent-bit
+    exit 1
+fi
+
+echo "[start-fluent-bit] Setup complete!"
+SCRIPT_EOF
+
+    chmod +x start-fluent-bit.sh
+    log "Scripts generated successfully"
+    
     # Check if scripts exist
     if [[ ! -f "start-fluent-bit.sh" ]]; then
         error "start-fluent-bit.sh not found"
