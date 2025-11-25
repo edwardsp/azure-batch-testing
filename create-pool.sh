@@ -33,7 +33,9 @@ POOL_ID="htc-pool"
 IMAGE_NAME="${ACR_LOGIN_SERVER}/batch-task:latest"
 VM_SIZE="${BATCH_POOL_VM_SIZE:-Standard_D2s_v3}"
 NODE_COUNT="${BATCH_POOL_NODE_COUNT:-3}"
+TASK_SLOTS_PER_NODE=1
 ENABLE_LOGGING=true
+SKIP_POOL_IMAGE=false
 
 usage() {
     cat << EOF
@@ -44,11 +46,16 @@ Options:
     -i, --image         Container image (default: \${ACR_LOGIN_SERVER}/batch-task:latest)
     -v, --vm-size       VM size (default: $VM_SIZE)
     -n, --node-count    Number of nodes (default: $NODE_COUNT)
+    -s, --slots         Task slots per node (default: 1)
     --no-logging        Disable Log Analytics logging (default: enabled)
+    --skip-pool-image   Don't specify image in pool config (default: false)
     -h, --help          Show this help message
 
 Example:
     $0 -p mypool -n 5 -v Standard_F4s_v2
+    
+Example (reproduce 8 pulls per node):
+    $0 -p test-pool -n 2 -s 8 -v Standard_D8s_v3 --skip-pool-image
 
 EOF
     exit 1
@@ -73,8 +80,16 @@ while [[ $# -gt 0 ]]; do
             NODE_COUNT="$2"
             shift 2
             ;;
+        -s|--slots)
+            TASK_SLOTS_PER_NODE="$2"
+            shift 2
+            ;;
         --no-logging)
             ENABLE_LOGGING=false
+            shift
+            ;;
+        --skip-pool-image)
+            SKIP_POOL_IMAGE=true
             shift
             ;;
         -h|--help)
@@ -91,7 +106,9 @@ log "  Pool ID: $POOL_ID"
 log "  Container Image: $IMAGE_NAME"
 log "  VM Size: $VM_SIZE"
 log "  Node Count: $NODE_COUNT"
+log "  Task Slots Per Node: $TASK_SLOTS_PER_NODE"
 log "  Logging Enabled: $ENABLE_LOGGING"
+log "  Skip Pool Image: $SKIP_POOL_IMAGE"
 echo
 
 # Set Batch account context
@@ -672,6 +689,16 @@ fi
 
 # Create pool configuration JSON
 # Note: Managed identity will be assigned after pool creation using az resource update
+
+# Build container image names array
+if [[ "$SKIP_POOL_IMAGE" == true ]]; then
+    CONTAINER_IMAGE_NAMES=""
+    log "Pool will NOT pre-pull container images (testing multiple pulls scenario)"
+else
+    CONTAINER_IMAGE_NAMES="\"$IMAGE_NAME\""
+    log "Pool will pre-pull container image: $IMAGE_NAME"
+fi
+
 POOL_CONFIG=$(cat << EOF
 {
   "id": "$POOL_ID",
@@ -686,7 +713,7 @@ POOL_CONFIG=$(cat << EOF
     "containerConfiguration": {
       "type": "dockerCompatible",
       "containerImageNames": [
-        "$IMAGE_NAME"
+        $CONTAINER_IMAGE_NAMES
       ],
       "containerRegistries": [
         {
@@ -703,7 +730,7 @@ POOL_CONFIG=$(cat << EOF
   "targetLowPriorityNodes": 0,
   "enableAutoScale": false,
   "enableInterNodeCommunication": false,
-  "taskSlotsPerNode": 1,
+  "taskSlotsPerNode": $TASK_SLOTS_PER_NODE,
   "taskSchedulingPolicy": {
     "nodeFillType": "spread"
   }
@@ -775,7 +802,7 @@ EOF
       "properties": {
         "vmSize": "$VM_SIZE",
         "interNodeCommunication": "Disabled",
-        "taskSlotsPerNode": 1,
+        "taskSlotsPerNode": $TASK_SLOTS_PER_NODE,
         "taskSchedulingPolicy": {
           "nodeFillType": "Spread"
         },
@@ -790,7 +817,7 @@ EOF
             "containerConfiguration": {
               "type": "DockerCompatible",
               "containerImageNames": [
-                "$IMAGE_NAME"
+                $CONTAINER_IMAGE_NAMES
               ],
               "containerRegistries": [
                 {
