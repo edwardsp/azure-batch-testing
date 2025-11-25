@@ -13,12 +13,28 @@ Customer scenario:
 ## Scripts
 
 ### 1. test-multi-pull.sh (Automated Test)
-Creates pool with 8 slots, no image pre-pull, runs 16 tasks, measures timing, queries ACR metrics to prove the issue.
+Creates pool with configurable slots, no image pre-pull, runs tasks, measures timing, queries ACR metrics to prove the issue.
 
 **Usage:**
 ```bash
+# Use defaults (2 nodes, 8 slots, 1 task per slot = 16 total tasks)
 ./test-multi-pull.sh
+
+# Custom configuration
+./test-multi-pull.sh -n <nodes> -s <slots> -v <vm-size> -t <tasks-per-slot>
+
+# Examples:
+./test-multi-pull.sh -n 4 -s 4                           # 4 nodes, 4 slots = 16 tasks
+./test-multi-pull.sh -n 2 -s 8 -t 2                      # 2 nodes, 8 slots, 2 tasks/slot = 32 tasks
+./test-multi-pull.sh -n 2 -s 4 -v Standard_D4s_v3        # Smaller VM
+./test-multi-pull.sh --help                              # Show all options
 ```
+
+**Parameters:**
+- `-n, --nodes` - Number of nodes (default: 2)
+- `-s, --slots` - Task slots per node (default: 8)
+- `-v, --vm-size` - VM size (default: Standard_D8s_v3)
+- `-t, --tasks-per-slot` - Tasks per slot (default: 1)
 
 ### 2. check-pulls-monitor.sh (Verify Pulls)
 Queries Azure Container Registry metrics to count actual image pulls. No SSH required.
@@ -28,18 +44,69 @@ Queries Azure Container Registry metrics to count actual image pulls. No SSH req
 ./check-pulls-monitor.sh -p <pool-id> -t <minutes>
 ```
 
+### 3. build-container.sh (Build with Custom Size)
+Build container images with random data to test pull behavior with different image sizes.
+
+**Usage:**
+```bash
+# Build default small image (~50MB)
+./build-container.sh
+
+# Build with 100MB of data
+./build-container.sh -s 100
+
+# Build with 500MB of data
+./build-container.sh -s 500
+
+# Build with 1GB of data
+./build-container.sh -s 1000
+```
+
+**Parameters:**
+- `-s, --size-mb` - Size of random data to add in MB (default: 0, no extra data)
+
+Use this to test how image size impacts pull timing and network bandwidth.
+
 ## Quick Test
 
 ```bash
 source batch-env.sh
+
+# Default test (2 nodes, 8 slots, 16 tasks)
 ./test-multi-pull.sh
+
+# Or customize:
+./test-multi-pull.sh -n 4 -s 4  # 4 nodes, 4 slots = 16 tasks
 ```
 
 This will:
-1. Create pool with 2 nodes, 8 slots each, NO image in pool config
-2. Submit 16 tasks (fills all slots simultaneously)
+1. Create pool with configurable nodes/slots, NO image in pool config
+2. Submit tasks to fill all slots simultaneously
 3. Monitor timing
-4. Query ACR metrics → Should show **16 pulls** (8 per node)
+4. Query ACR metrics → Should show **NODE_COUNT × TASK_SLOTS** pulls
+
+## Testing with Different Image Sizes
+
+To test how container size impacts pull timing:
+
+```bash
+# Test with small image (default ~50MB)
+./test-multi-pull.sh
+
+# Rebuild with 100MB and test
+./build-container.sh -s 100
+./test-multi-pull.sh
+
+# Rebuild with 500MB and test
+./build-container.sh -s 500
+./test-multi-pull.sh
+
+# Rebuild with 1GB and test
+./build-container.sh -s 1000
+./test-multi-pull.sh
+```
+
+Compare ACR metrics (TotalPullSizeBytes) and task timing across different sizes.
 
 ## Manual Test
 

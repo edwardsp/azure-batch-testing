@@ -28,40 +28,92 @@ info() {
     echo -e "${BLUE}[INFO]${NC} $1"
 }
 
+usage() {
+    cat << EOF
+Usage: $0 [OPTIONS]
+
+Test multiple container pulls per node scenario.
+
+Options:
+    -n, --nodes         Number of nodes (default: 2)
+    -s, --slots         Task slots per node (default: 8)
+    -v, --vm-size       VM size (default: Standard_D8s_v3)
+    -t, --tasks-per-slot Tasks per slot (default: 1)
+    -h, --help          Show this help message
+
+Example:
+    $0 -n 2 -s 8 -v Standard_D8s_v3 -t 1
+    $0 --nodes 4 --slots 4 --vm-size Standard_D4s_v3
+
+EOF
+    exit 0
+}
+
+# Default configuration
+POOL_ID="multi-pull-test-2"
+JOB_ID="multi-pull-2-$(date +%s)"
+NODE_COUNT=2
+TASK_SLOTS=8
+VM_SIZE="Standard_D8s_v3"  # 8 vCPUs to support 8 task slots
+TASKS_PER_SLOT=1
+LOOKBACK_MINUTES=10  # Time window for ACR metrics
+
+# Parse command line arguments
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--nodes)
+            NODE_COUNT="$2"
+            shift 2
+            ;;
+        -s|--slots)
+            TASK_SLOTS="$2"
+            shift 2
+            ;;
+        -v|--vm-size)
+            VM_SIZE="$2"
+            shift 2
+            ;;
+        -t|--tasks-per-slot)
+            TASKS_PER_SLOT="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            ;;
+        *)
+            error "Unknown option: $1. Use -h for help."
+            ;;
+    esac
+done
+
+# Calculate total tasks
+TOTAL_TASKS=$((NODE_COUNT * TASK_SLOTS * TASKS_PER_SLOT))
+
 # Check if environment is sourced
 if [[ -z "$BATCH_ACCOUNT_NAME" ]]; then
     error "Environment not configured. Run: source batch-env.sh"
 fi
 
-cat << 'EOF'
+cat << EOF
 ================================================================================
 TESTING MULTIPLE PULLS PER NODE SCENARIO
 ================================================================================
 
 Customer Scenario:
-- Pool with 8 task slots per node (no image in pool config)
+- Pool with task slots per node (no image in pool config)
 - Tasks launched concurrently, all specifying the same container image
 - Each task slot triggers a separate docker pull
-- Result: 8 concurrent pulls of the same image per node
+- Result: Multiple concurrent pulls of the same image per node
 
 This test will:
-1. Create a pool with 8 slots per node, WITHOUT pre-pulling the image
-2. Submit 16 tasks (8 per node) that all start simultaneously
+1. Create a pool with ${TASK_SLOTS} slots per node, WITHOUT pre-pulling the image
+2. Submit ${TOTAL_TASKS} tasks (${TASKS_PER_SLOT} task(s) per slot) that start simultaneously
 3. Monitor Docker pull behavior on the nodes
 4. Measure impact on task startup time
 
 EOF
 
 read -p "Press Enter to continue or Ctrl+C to cancel..."
-
-# Configuration
-POOL_ID="multi-pull-test"
-JOB_ID="multi-pull-$(date +%s)"
-NODE_COUNT=2
-TASK_SLOTS=8
-VM_SIZE="Standard_D8s_v3"  # 8 vCPUs to support 8 task slots
-TOTAL_TASKS=$((NODE_COUNT * TASK_SLOTS))
-LOOKBACK_MINUTES=10  # Time window for ACR metrics
 
 log "Test Configuration:"
 log "  Pool ID: $POOL_ID"

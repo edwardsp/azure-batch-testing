@@ -118,7 +118,7 @@ log "Job created successfully!"
 # Create tasks
 log "Creating $TASK_COUNT tasks..."
 
-# Create temporary file for task JSON
+# Create temporary file for task JSON batch
 TASK_JSON_FILE=$(mktemp)
 trap "rm -f $TASK_JSON_FILE" EXIT
 
@@ -126,61 +126,80 @@ trap "rm -f $TASK_JSON_FILE" EXIT
 # Use jq to properly escape the value as JSON
 STORAGE_KEY_JSON=$(echo -n "$STORAGE_ACCOUNT_KEY" | jq -R -s '.')
 
-for i in $(seq 1 $TASK_COUNT); do
-    TASK_ID=$(printf "task-%04d" $i)
+# Batch size for task creation (Azure Batch allows up to 500 tasks per request)
+BATCH_SIZE=500
+TOTAL_CREATED=0
+
+# Create tasks in batches
+for batch_start in $(seq 1 $BATCH_SIZE $TASK_COUNT); do
+    batch_end=$((batch_start + BATCH_SIZE - 1))
+    if [[ $batch_end -gt $TASK_COUNT ]]; then
+        batch_end=$TASK_COUNT
+    fi
     
-    # Create task configuration using jq for proper JSON generation
-    # containerRunOptions includes fluentd logging driver with job/task labels
-    # Labels are sent via fluentd-labels option to ensure they're properly forwarded
-    jq -n \
-      --arg taskId "$TASK_ID" \
-      --arg jobId "$JOB_ID" \
-      --arg poolId "$POOL_ID" \
-      --arg cmdLine "/bin/bash -c '/app/task.sh'" \
-      --arg imageName "$IMAGE_NAME" \
-      --arg storageAccount "$STORAGE_ACCOUNT_NAME" \
-      --argjson storageKey "$STORAGE_KEY_JSON" \
-      '{
-        "id": $taskId,
-        "commandLine": $cmdLine,
-        "containerSettings": {
-          "imageName": $imageName,
-          "containerRunOptions": "--rm --log-driver=fluentd --log-opt fluentd-address=127.0.0.1:24224 --log-opt tag=batch.\($jobId).\($taskId) --log-opt labels=batch_job_id,batch_task_id,batch_pool_id --label batch_job_id=\($jobId) --label batch_task_id=\($taskId) --label batch_pool_id=\($poolId)"
-        },
-        "environmentSettings": [
-          {
-            "name": "BATCH_JOB_ID",
-            "value": $jobId
-          },
-          {
-            "name": "BATCH_TASK_ID",
-            "value": $taskId
-          },
-          {
-            "name": "BATCH_POOL_ID",
-            "value": $poolId
-          },
-          {
-            "name": "STORAGE_ACCOUNT_NAME",
-            "value": $storageAccount
-          },
-          {
-            "name": "STORAGE_ACCOUNT_KEY",
-            "value": $storageKey
-          }
-        ]
-      }' > "$TASK_JSON_FILE"
+    # Build array of tasks for this batch
+    TASKS_ARRAY="["
+    for i in $(seq $batch_start $batch_end); do
+        TASK_ID=$(printf "task-%04d" $i)
+        
+        # Create task configuration using jq for proper JSON generation
+        TASK_JSON=$(jq -n \
+          --arg taskId "$TASK_ID" \
+          --arg jobId "$JOB_ID" \
+          --arg poolId "$POOL_ID" \
+          --arg cmdLine "/bin/bash -c '/app/task.sh'" \
+          --arg imageName "$IMAGE_NAME" \
+          --arg storageAccount "$STORAGE_ACCOUNT_NAME" \
+          --argjson storageKey "$STORAGE_KEY_JSON" \
+          '{
+            "id": $taskId,
+            "commandLine": $cmdLine,
+            "containerSettings": {
+              "imageName": $imageName,
+              "containerRunOptions": "--rm --log-driver=fluentd --log-opt fluentd-sub-second-precision=true --log-opt fluentd-address=127.0.0.1:24224 --log-opt tag=batch.\($jobId).\($taskId) --log-opt labels=batch_job_id,batch_task_id,batch_pool_id --label batch_job_id=\($jobId) --label batch_task_id=\($taskId) --label batch_pool_id=\($poolId)"
+            },
+            "environmentSettings": [
+              {
+                "name": "BATCH_JOB_ID",
+                "value": $jobId
+              },
+              {
+                "name": "BATCH_TASK_ID",
+                "value": $taskId
+              },
+              {
+                "name": "BATCH_POOL_ID",
+                "value": $poolId
+              },
+              {
+                "name": "STORAGE_ACCOUNT_NAME",
+                "value": $storageAccount
+              },
+              {
+                "name": "STORAGE_ACCOUNT_KEY",
+                "value": $storageKey
+              }
+            ]
+          }')
+        
+        TASKS_ARRAY="$TASKS_ARRAY$TASK_JSON"
+        if [[ $i -lt $batch_end ]]; then
+            TASKS_ARRAY="$TASKS_ARRAY,"
+        fi
+    done
+    TASKS_ARRAY="$TASKS_ARRAY]"
     
-    # Create task using JSON file
+    # Write batch to file
+    echo "$TASKS_ARRAY" > "$TASK_JSON_FILE"
+    
+    # Create batch of tasks
     az batch task create \
         --job-id "$JOB_ID" \
         --json-file "$TASK_JSON_FILE" \
-        > /dev/null 2>&1 || warn "Failed to create task $TASK_ID"
+        > /dev/null 2>&1 || warn "Failed to create tasks batch $batch_start-$batch_end"
     
-    # Show progress
-    if [[ $((i % 10)) -eq 0 ]] || [[ $i -eq $TASK_COUNT ]]; then
-        echo -ne "\r  Created $i/$TASK_COUNT tasks"
-    fi
+    TOTAL_CREATED=$batch_end
+    echo -ne "\r  Created $TOTAL_CREATED/$TASK_COUNT tasks"
 done
 
 echo

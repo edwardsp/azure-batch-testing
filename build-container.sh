@@ -32,6 +32,7 @@ fi
 IMAGE_NAME="batch-task"
 IMAGE_TAG="latest"
 BUILD_DIR="."
+DATA_SIZE_MB=0  # 0 means no data files
 
 usage() {
     cat << EOF
@@ -41,10 +42,18 @@ Options:
     -i, --image-name    Image name (default: batch-task)
     -t, --tag           Image tag (default: latest)
     -d, --directory     Build directory (default: .)
+    -s, --size          Data size in MB to add to image (default: 0 = no data)
     -h, --help          Show this help message
 
+Data Size Examples:
+    -s 100     Add 100 MB of random data to image
+    -s 500     Add 500 MB of random data to image
+    -s 1000    Add 1 GB of random data to image
+
 Example:
-    $0 -i batch-task -t v1.0
+    $0 -i batch-task -t v1.0 -s 500
+
+Note: Running with same image:tag will overwrite the existing image in ACR.
 
 EOF
     exit 1
@@ -63,6 +72,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         -d|--directory)
             BUILD_DIR="$2"
+            shift 2
+            ;;
+        -s|--size)
+            DATA_SIZE_MB="$2"
             shift 2
             ;;
         -h|--help)
@@ -89,15 +102,67 @@ log "Building container image using Azure Container Registry"
 log "  ACR: $ACR_NAME"
 log "  Image: $FULL_IMAGE_NAME"
 log "  Build directory: $BUILD_DIR"
+if [[ $DATA_SIZE_MB -gt 0 ]]; then
+    log "  Data size: ${DATA_SIZE_MB} MB"
+fi
 echo
+
+# Generate random data files if requested
+if [[ $DATA_SIZE_MB -gt 0 ]]; then
+    DATA_DIR="$BUILD_DIR/data"
+    log "Generating ${DATA_SIZE_MB} MB of random data..."
+    
+    # Remove old data directory if it exists
+    rm -rf "$DATA_DIR"
+    mkdir -p "$DATA_DIR"
+    
+    # Create random binary files (split into 10MB chunks for efficiency)
+    CHUNK_SIZE=10  # MB per file
+    NUM_CHUNKS=$((DATA_SIZE_MB / CHUNK_SIZE))
+    REMAINDER=$((DATA_SIZE_MB % CHUNK_SIZE))
+    
+    for i in $(seq 1 $NUM_CHUNKS); do
+        dd if=/dev/urandom of="$DATA_DIR/data_$(printf "%03d" $i).bin" bs=1M count=$CHUNK_SIZE 2>/dev/null
+    done
+    
+    # Create remainder file if needed
+    if [[ $REMAINDER -gt 0 ]]; then
+        dd if=/dev/urandom of="$DATA_DIR/data_remainder.bin" bs=1M count=$REMAINDER 2>/dev/null
+    fi
+    
+    ACTUAL_SIZE=$(du -sm "$DATA_DIR" | cut -f1)
+    log "Created ${ACTUAL_SIZE} MB of data in $DATA_DIR"
+    
+    # Update Dockerfile to include data
+    DOCKERFILE_WITH_DATA=$(mktemp)
+    trap "rm -f $DOCKERFILE_WITH_DATA" EXIT
+    
+    cat "$BUILD_DIR/Dockerfile" > "$DOCKERFILE_WITH_DATA"
+    cat >> "$DOCKERFILE_WITH_DATA" << 'EOF'
+
+# Add random data files to increase image size
+COPY data/ /app/data/
+EOF
+    
+    log "Updated Dockerfile to include data files"
+    DOCKERFILE_PATH="$DOCKERFILE_WITH_DATA"
+else
+    DOCKERFILE_PATH="$BUILD_DIR/Dockerfile"
+fi
 
 # Build and push using ACR build
 log "Starting ACR build task..."
 az acr build \
     --registry "$ACR_NAME" \
     --image "${IMAGE_NAME}:${IMAGE_TAG}" \
-    --file "$BUILD_DIR/Dockerfile" \
+    --file "$DOCKERFILE_PATH" \
     "$BUILD_DIR" || error "ACR build failed"
+
+# Clean up data directory if it was created
+if [[ $DATA_SIZE_MB -gt 0 ]] && [[ -d "$DATA_DIR" ]]; then
+    log "Cleaning up temporary data files..."
+    rm -rf "$DATA_DIR"
+fi
 
 echo
 log "Container build completed successfully!"

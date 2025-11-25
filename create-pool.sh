@@ -278,11 +278,39 @@ retry_apt() {
 }
 
 retry_apt sudo apt-get update || exit 1
-retry_apt sudo apt-get install -y fluent-bit python3-pip || exit 1
+retry_apt sudo apt-get install -y fluent-bit python3-pip jq || exit 1
 
-# Note: Docker daemon keeps default json-file log driver for Batch system containers.
-# Task containers explicitly use fluentd driver via --log-driver in containerRunOptions.
-echo "[start-fluent-bit] Docker daemon using default configuration (no changes needed)"
+# Configure Docker daemon to limit concurrent pulls
+echo "[start-fluent-bit] Configuring Docker daemon to limit concurrent downloads..."
+DOCKER_DAEMON_JSON="/etc/docker/daemon.json"
+
+# Read existing config or create empty object
+if [ -f "$DOCKER_DAEMON_JSON" ]; then
+    EXISTING_CONFIG=$(sudo cat "$DOCKER_DAEMON_JSON")
+else
+    EXISTING_CONFIG="{}"
+fi
+
+# Add max-concurrent-downloads setting (default is 3, set to 1 to serialize pulls)
+NEW_CONFIG=$(echo "$EXISTING_CONFIG" | jq '. + {"max-concurrent-downloads": 1}')
+echo "$NEW_CONFIG" | sudo tee "$DOCKER_DAEMON_JSON" > /dev/null
+
+echo "[start-fluent-bit] Docker daemon configuration updated:"
+sudo cat "$DOCKER_DAEMON_JSON"
+
+# Restart Docker to apply changes
+echo "[start-fluent-bit] Restarting Docker daemon..."
+sudo systemctl restart docker
+sleep 5
+
+# Verify Docker is running
+if sudo systemctl is-active --quiet docker; then
+    echo "[start-fluent-bit] Docker daemon restarted successfully with max-concurrent-downloads=1"
+else
+    echo "[start-fluent-bit] ERROR: Docker daemon failed to restart"
+    sudo systemctl status docker
+    exit 1
+fi
 
 # Install Python requests for token refresh
 echo "[start-fluent-bit] Installing Python dependencies..."
