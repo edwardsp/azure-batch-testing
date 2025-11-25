@@ -280,6 +280,22 @@ echo "[start-fluent-bit] Creating Fluent Bit configuration directory..."
 sudo mkdir -p /etc/fluent-bit
 echo "[start-fluent-bit] Configuration directory created"
 
+# Create Lua script to preserve original event timestamp
+sudo tee /etc/fluent-bit/preserve_timestamp.lua > /dev/null << 'LUA_EOF'
+function preserve_timestamp(tag, timestamp, record)
+    -- Convert Fluent Bit timestamp (seconds since epoch) to ISO8601 format
+    -- timestamp is a Lua number (seconds.nanoseconds)
+    local sec = math.floor(timestamp)
+    local nsec = math.floor((timestamp - sec) * 1000000000)
+    local msec = math.floor(nsec / 1000000)
+    
+    -- Format as ISO8601 with milliseconds: YYYY-MM-DDTHH:MM:SS.sssZ
+    record["event_time"] = os.date("!%Y-%m-%dT%H:%M:%S", sec) .. string.format(".%03dZ", msec)
+    
+    return 2, timestamp, record
+end
+LUA_EOF
+
 # Create wrapper script for Fluent Bit with dynamic token injection
 sudo tee /usr/local/bin/fluent-bit-with-auth.sh > /dev/null << 'WRAPPER_EOF'
 #!/bin/bash
@@ -349,6 +365,24 @@ update_config() {
     Rename    attrs_batch_task_id  batch_task_id
     Rename    attrs_batch_pool_id  batch_pool_id
     Add       source                batch_container
+
+[FILTER]
+    Name              record_modifier
+    Match             docker.*
+    Allowlist_key     batch_job_id
+    Allowlist_key     batch_task_id
+    Allowlist_key     batch_pool_id
+    Allowlist_key     log
+    Allowlist_key     source
+    Allowlist_key     container_id
+    Allowlist_key     container_name
+    Allowlist_key     event_time
+
+[FILTER]
+    Name      lua
+    Match     docker.*
+    script    /etc/fluent-bit/preserve_timestamp.lua
+    call      preserve_timestamp
 
 [OUTPUT]
     Name              http

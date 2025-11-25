@@ -270,6 +270,7 @@ TABLE_SCHEMA='{
       "name": "BatchContainerLogs_CL",
       "columns": [
         {"name": "TimeGenerated", "type": "datetime"},
+        {"name": "event_time", "type": "datetime"},
         {"name": "batch_job_id", "type": "string"},
         {"name": "batch_task_id", "type": "string"},
         {"name": "batch_pool_id", "type": "string"},
@@ -318,6 +319,7 @@ cat > /tmp/dcr-config-${RANDOM_SUFFIX}.json << DCREOF
       "Custom-BatchContainerLogs_CL": {
         "columns": [
           {"name": "TimeGenerated", "type": "datetime"},
+          {"name": "event_time", "type": "datetime"},
           {"name": "batch_job_id", "type": "string"},
           {"name": "batch_task_id", "type": "string"},
           {"name": "batch_pool_id", "type": "string"},
