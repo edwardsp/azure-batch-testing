@@ -1,6 +1,8 @@
 # Azure Batch HTC Job Queue
 
-This project implements a High Throughput Computing (HTC) job queue using Azure Batch. It demonstrates a cloud-runner service where independent tasks download data from Azure Storage, perform computation, and upload results.
+This project implements a High Throughput Computing (HTC) job queue using Azure Batch. This has been created for testing purposes in particular looking at logging to Azure Log Analytics using Fluent Bit.
+
+> Warning: The Azure Storage, Azure Batch and Azure Container Registry all have public access enabled for simplicity. Do not use this configuration in production workloads.
 
 ## Architecture
 
@@ -410,29 +412,27 @@ rclone copy "azureblob:input-data/$INPUT_FILE" . --progress --retries=10
 
 ## Architecture Diagram
 
-```
-┌─────────────────┐
-│  Azure CLI      │
-│  (Local)        │
-└────────┬────────┘
-         │
-         ├─────────────────────────────────────────┐
-         │                                         │
-         ▼                                         ▼
-┌─────────────────┐                      ┌─────────────────┐
-│ Azure Batch     │                      │ Azure Storage   │
-│ - Pool          │◄────────────────────►│ - input-data    │
-│ - Jobs          │  Container pulls/    │ - output-data   │
-│ - Tasks         │  pushes data         │                 │
-└────────┬────────┘                      └─────────────────┘
-         │
-         │ Pulls image
-         ▼
-┌─────────────────┐                      ┌─────────────────┐
-│ Azure Container │                      │ Log Analytics   │
-│ Registry (ACR)  │                      │ - Diagnostics   │
-│ - batch-task    │                      │ - Metrics       │
-└─────────────────┘                      └─────────────────┘
+```mermaid
+graph TB
+    CLI[Azure CLI<br/>Local]
+    
+    Batch[Azure Batch<br/>- Pool<br/>- Jobs<br/>- Tasks]
+    Storage[Azure Storage<br/>- input-data<br/>- output-data]
+    ACR[Azure Container Registry<br/>- batch-task]
+    LogAnalytics[Log Analytics<br/>- Diagnostics<br/>- Metrics]
+    
+    CLI -->|Deploy & Manage| Batch
+    CLI -->|Upload Data| Storage
+    
+    Batch <-->|Download Input<br/>Upload Results| Storage
+    Batch -->|Pull Image| ACR
+    Batch -.->|Logs & Metrics| LogAnalytics
+    
+    style CLI fill:#e1f5ff
+    style Batch fill:#fff4e1
+    style Storage fill:#e8f5e9
+    style ACR fill:#f3e5f5
+    style LogAnalytics fill:#fce4ec
 ```
 
 ## Additional Resources
