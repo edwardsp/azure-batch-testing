@@ -6,121 +6,54 @@ This solution implements **transparent container logging** for Azure Batch workl
 
 ## Architecture Components
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                      Azure Batch Pool Node                      │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ Container Task (User Code)                               │  │
-│  │ - Writes to stdout/stderr normally                       │  │
-│  │ - No logging configuration required                      │  │
-│  └────────────────┬─────────────────────────────────────────┘  │
-│                   │ stdout/stderr                               │
-│                   ▼                                             │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ Docker Fluentd Log Driver                                │  │
-│  │ - Configured via --log-driver=fluentd in task options   │  │
-│  │ - Injects metadata labels:                               │  │
-│  │   * batch_job_id                                         │  │
-│  │   * batch_task_id                                        │  │
-│  │   * batch_pool_id                                        │  │
-│  │ - Target: localhost:24224                                │  │
-│  └────────────────┬─────────────────────────────────────────┘  │
-│                   │ Forward protocol                            │
-│                   ▼                                             │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ Fluent Bit 4.0.0                                         │  │
-│  │ [INPUT]                                                  │  │
-│  │   Name: forward                                          │  │
-│  │   Listen: 0.0.0.0:24224                                  │  │
-│  │                                                          │  │
-│  │ [FILTER] nest - Extract nested attributes               │  │
-│  │ [FILTER] modify - Rename fields, add 'source'           │  │
-│  │                                                          │  │
-│  │ [OUTPUT]                                                 │  │
-│  │   Name: http                                             │  │
-│  │   Host: {DCE_HOST}                                       │  │
-│  │   URI: /dataCollectionRules/{DCR_ID}/streams/...        │  │
-│  │   Authorization: Bearer {managed_identity_token}        │  │
-│  └────────────────┬─────────────────────────────────────────┘  │
-│                   │                                             │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ Token Refresh Service (systemd)                         │  │
-│  │ - Python script: refresh-token.py                       │  │
-│  │ - Calls Azure IMDS every 45 minutes                     │  │
-│  │ - Resource: https://monitor.azure.com/                  │  │
-│  │ - Writes: /var/run/fluent-bit-token                     │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-                    │ HTTPS (TLS 1.2+)
-                    │ Bearer Token Authentication
-                    ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                  Azure Monitor (Control Plane)                  │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ Data Collection Endpoint (DCE)                           │  │
-│  │ - Regional ingestion endpoint                            │  │
-│  │ - HTTPS only, validates bearer tokens                    │  │
-│  │ - Location: swedencentral-1.ingest.monitor.azure.com    │  │
-│  └────────────────┬─────────────────────────────────────────┘  │
-│                   │                                             │
-│                   ▼                                             │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ Data Collection Rule (DCR)                               │  │
-│  │ - Schema validation                                      │  │
-│  │ - Stream: Custom-BatchContainerLogs_CL                   │  │
-│  │ - Destination: Log Analytics Workspace                   │  │
-│  │ - Access control via RBAC                                │  │
-│  └────────────────┬─────────────────────────────────────────┘  │
-│                   │                                             │
-│                   ▼                                             │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ Log Analytics Workspace                                  │  │
-│  │ - Custom Table: BatchContainerLogs_CL                    │  │
-│  │ - Schema (8 columns):                                    │  │
-│  │   * TimeGenerated (datetime)                             │  │
-│  │   * batch_job_id (string)                                │  │
-│  │   * batch_task_id (string)                               │  │
-│  │   * batch_pool_id (string)                               │  │
-│  │   * log (string) - actual log message                    │  │
-│  │   * source (string) - "batch_container"                  │  │
-│  │   * Computer (string) - node hostname                    │  │
-│  │   * _ResourceId (string) - Azure resource ID             │  │
-│  │                                                          │  │
-│  │ Query Example:                                           │  │
-│  │   BatchContainerLogs_CL                                  │  │
-│  │   | where batch_job_id == "my-job"                       │  │
-│  │   | order by TimeGenerated desc                          │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-
-┌─────────────────────────────────────────────────────────────────┐
-│                   Identity & Access Management                  │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ User-Assigned Managed Identity                           │  │
-│  │ - Assigned to Batch pool at creation time                │  │
-│  │ - Used by all nodes in the pool                          │  │
-│  │ - No secrets or keys stored on nodes                     │  │
-│  │ - Tokens obtained via Azure IMDS                         │  │
-│  └────────────────┬─────────────────────────────────────────┘  │
-│                   │                                             │
-│                   ▼                                             │
-│  ┌──────────────────────────────────────────────────────────┐  │
-│  │ RBAC Role Assignment                                     │  │
-│  │ - Role: "Monitoring Metrics Publisher"                   │  │
-│  │ - Scope: Data Collection Rule (DCR)                      │  │
-│  │ - Assigned to: Managed Identity Principal ID             │  │
-│  │ - Allows: Ingestion to DCR's configured streams          │  │
-│  └──────────────────────────────────────────────────────────┘  │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
+```mermaid
+graph TB
+    subgraph BatchNode["Azure Batch Pool Node"]
+        Container["Container Task (User Code)<br/>• Writes to stdout/stderr<br/>• No logging config required"]
+        
+        DockerDriver["Docker Fluentd Log Driver<br/>• --log-driver=fluentd<br/>• Labels: job_id, task_id, pool_id<br/>• Target: localhost:24224"]
+        
+        FluentBit["Fluent Bit 4.0.0<br/>INPUT: forward :24224<br/>FILTER: nest + modify<br/>OUTPUT: http to DCE"]
+        
+        TokenService["Token Refresh Service<br/>• Python: refresh-token.py<br/>• Azure IMDS every 45min<br/>• Writes: /var/run/fluent-bit-token"]
+        
+        Container -->|stdout/stderr| DockerDriver
+        DockerDriver -->|Forward protocol| FluentBit
+        TokenService -.->|provides token| FluentBit
+    end
+    
+    subgraph AzureMonitor["Azure Monitor"]
+        DCE["Data Collection Endpoint (DCE)<br/>• Regional ingestion endpoint<br/>• Validates bearer tokens<br/>• swedencentral-1.ingest.monitor.azure.com"]
+        
+        DCR["Data Collection Rule (DCR)<br/>• Schema validation<br/>• Stream: Custom-BatchContainerLogs_CL<br/>• Access control via RBAC"]
+        
+        LAW["Log Analytics Workspace<br/>• Table: BatchContainerLogs_CL<br/>• 8 columns: TimeGenerated, batch_job_id,<br/>  batch_task_id, batch_pool_id, log,<br/>  source, Computer, _ResourceId"]
+        
+        DCE --> DCR
+        DCR --> LAW
+    end
+    
+    subgraph Identity["Identity & Access Management"]
+        ManagedIdentity["User-Assigned Managed Identity<br/>• Assigned to Batch pool<br/>• No secrets stored<br/>• Tokens from IMDS"]
+        
+        RBAC["RBAC Role Assignment<br/>• Role: Monitoring Metrics Publisher<br/>• Scope: DCR<br/>• Allows: DCR stream ingestion"]
+        
+        ManagedIdentity --> RBAC
+    end
+    
+    FluentBit -->|HTTPS + Bearer Token| DCE
+    TokenService -->|OAuth2 token request| IMDS[Azure IMDS]
+    IMDS -->|Access token| TokenService
+    ManagedIdentity -.->|authenticates| DCE
+    RBAC -.->|authorizes| DCR
+    
+    classDef batchNode fill:#e1f5ff,stroke:#0078d4,stroke-width:2px
+    classDef azure fill:#fff4e1,stroke:#ff8c00,stroke-width:2px
+    classDef identity fill:#e8f5e9,stroke:#4caf50,stroke-width:2px
+    
+    class Container,DockerDriver,FluentBit,TokenService batchNode
+    class DCE,DCR,LAW azure
+    class ManagedIdentity,RBAC identity
 ```
 
 ## Key Design Decisions
